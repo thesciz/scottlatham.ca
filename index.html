@@ -53,6 +53,23 @@ nav span { font-weight: 500; color: #7e8da8; border: 1px solid #2a3a5c; padding:
   nav > * { width: 100%; }
   nav a { padding: 17px 0; } nav span { padding: 16px 0; }
 }
+/* Motion. The dot lights up, then the page arrives with its first ripple. */
+canvas { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+main { position: relative; }
+@media (prefers-reduced-motion: no-preference) {
+  .dot { animation: ignite .9s cubic-bezier(.2, .9, .3, 1) both; }
+  h1, p, nav { animation: rise 1.1s cubic-bezier(.2, .7, .2, 1) both; }
+  h1 { animation-delay: .3s; }
+  p { animation-delay: .5s; }
+  nav { animation-delay: .7s; }
+  header, footer { animation: fade 1.4s ease 1s both; }
+}
+@keyframes ignite {
+  from { transform: scale(0); box-shadow: 0 0 0 rgba(91,141,239,0); }
+  45% { transform: scale(1.7); box-shadow: 0 0 90px 24px rgba(122,166,245,.75); }
+}
+@keyframes rise { from { opacity: 0; transform: translateY(18px); filter: blur(8px); } }
+@keyframes fade { from { opacity: 0; } }
 /* Fonts are embedded so the page never falls back to another typeface. */
 @font-face {
   font-family: 'Newsreader';
@@ -83,6 +100,7 @@ nav span { font-weight: 500; color: #7e8da8; border: 1px solid #2a3a5c; padding:
 </style>
 </head>
 <body>
+<canvas aria-hidden="true"></canvas>
 <header><span>Scott Latham</span><span>London</span></header>
 <main>
   <button class="dot" type="button" aria-label="Say something"></button>
@@ -111,6 +129,155 @@ nav span { font-weight: 500; color: #7e8da8; border: 1px solid #2a3a5c; padding:
     const others = lines.filter(l => l !== line.textContent);
     line.textContent = others[Math.floor(Math.random() * others.length)];
   });
+}
+</script>
+<script>
+{
+  // A field of points around the dot. Ripples leave the dot, the pointer lifts
+  // the points near it, and a press anywhere sends a shockwave.
+  // Without WebGL the page is simply the still design.
+  const canvas = document.querySelector("canvas"), dot = document.querySelector(".dot"), main = document.querySelector("main");
+  const gl = canvas.getContext("webgl", { alpha: true, antialias: false, powerPreference: "low-power" });
+  const calm = matchMedia("(prefers-reduced-motion: reduce)");
+  const WAVES = 6;
+
+  const vertex = `attribute vec2 a; void main() { gl_Position = vec4(a, 0., 1.); }`;
+  const fragment = `
+    precision highp float;
+    uniform vec2 size, text, reach;
+    uniform float ratio, time;
+    uniform vec3 pointer;            // x, y, strength
+    uniform vec4 waves[${WAVES}];    // x, y, age, strength
+    const float GAP = 24.;
+    void main() {
+      vec2 p = vec2(gl_FragCoord.x, size.y * ratio - gl_FragCoord.y) / ratio;
+      vec2 c = (floor(p / GAP) + .5) * GAP;
+      vec2 push = vec2(0.);
+      float lit = 0.;
+      for (int i = 0; i < ${WAVES}; i++) {
+        vec4 w = waves[i];
+        if (w.w <= 0.) continue;
+        vec2 away = c - w.xy;
+        float d = length(away), x = d - w.z * 330.;
+        // A bright front with a long, soft tail behind it.
+        float front = exp(-x * x / (x > 0. ? 900. : 5200.)) * w.w * exp(-w.z * .55);
+        lit += front;
+        push += away / max(d, 1.) * front * 9.;
+      }
+      vec2 near = c - pointer.xy;
+      float hover = exp(-dot(near, near) / 19000.) * pointer.z;
+      lit += hover * .75;
+      push += near / max(length(near), 1.) * hover * 6.;
+      float drift = .5 + .5 * sin(c.x * .011 + time * .35) * sin(c.y * .014 - time * .27);
+      // Keep the field quiet behind the words.
+      float open = mix(.2, 1., smoothstep(.6, 1.25, length((c - text) / reach)));
+      push *= min(1., 8. / max(length(push), .001));
+      float radius = .7 + .35 * drift + min(lit, 1.2) * 1.5;
+      float shape = 1. - smoothstep(radius - .6, radius + .6, length(p - c - push));
+      float alpha = shape * min(.07 + .13 * drift + lit * .95, 1.) * open;
+      vec3 colour = mix(vec3(.36, .55, .94), vec3(.68, .82, 1.), min(lit, 1.));
+      gl_FragColor = vec4(colour * alpha, alpha);
+    }`;
+
+  const start = () => {
+    const program = gl.createProgram();
+    for (const [type, source] of [[gl.VERTEX_SHADER, vertex], [gl.FRAGMENT_SHADER, fragment]]) {
+      const shader = gl.createShader(type);
+      gl.shaderSource(shader, source);
+      gl.compileShader(shader);
+      gl.attachShader(program, shader);
+    }
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return;
+    gl.useProgram(program);
+    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.bindAttribLocation(program, 0, "a");
+    gl.vertexAttribPointer(gl.getAttribLocation(program, "a"), 2, gl.FLOAT, false, 0, 0);
+    const at = name => gl.getUniformLocation(program, name);
+    const u = { size: at("size"), text: at("text"), reach: at("reach"), ratio: at("ratio"), time: at("time"), pointer: at("pointer"), waves: at("waves") };
+
+    let waves = [], home = [0, 0], frame = 0, last = 0, clock = 0, next = .35;
+    const pointer = { x: 0, y: 0, power: 0, toX: 0, toY: 0, toPower: 0 };
+    const spot = e => { const b = canvas.getBoundingClientRect(); return [e.clientX - b.left, e.clientY - b.top]; };
+
+    const measure = () => {
+      const b = canvas.getBoundingClientRect(), m = main.getBoundingClientRect();
+      const ratio = Math.min(devicePixelRatio || 1, 2);
+      canvas.width = Math.round(b.width * ratio);
+      canvas.height = Math.round(b.height * ratio);
+      gl.viewport(0, 0, canvas.width, canvas.height);
+      // offsetTop ignores the intro's transforms, so the centre is right from the first frame.
+      home = [m.left - b.left + dot.offsetLeft + dot.offsetWidth / 2, m.top - b.top + dot.offsetTop + dot.offsetHeight / 2];
+      gl.uniform2f(u.size, canvas.width / ratio, canvas.height / ratio);
+      gl.uniform2f(u.text, m.left - b.left + m.width / 2, m.top - b.top + m.height * .56);
+      gl.uniform2f(u.reach, m.width * .62, m.height * .58);
+      gl.uniform1f(u.ratio, ratio);
+      if (calm.matches) paint();
+    };
+    const paint = () => {
+      const data = new Float32Array(WAVES * 4);
+      waves.forEach((w, i) => data.set([w.x, w.y, clock - w.born, w.power], i * 4));
+      gl.uniform4fv(u.waves, data);
+      gl.uniform3f(u.pointer, pointer.x, pointer.y, pointer.power);
+      gl.uniform1f(u.time, clock);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    };
+    const send = ([x, y], power) => {
+      waves.push({ x, y, power, born: clock });
+      if (waves.length > WAVES) waves.shift();
+    };
+    const beat = () => dot.animate(
+      [{}, { transform: "scale(1.35)", boxShadow: "0 0 52px 10px rgba(122,166,245,.8)", offset: .25 }, {}],
+      { duration: 1100, easing: "ease-out" });
+    const tick = now => {
+      // Cap the step so returning to the tab doesn't jump.
+      const step = Math.min((now - last) / 1000, .05);
+      last = now;
+      clock += step;
+      if (clock >= next) {
+        const first = next < 1;
+        send(home, first ? 1.15 : .6);
+        if (!first) beat();
+        next = clock + 5.5;
+      }
+      waves = waves.filter(w => clock - w.born < 7);
+      const ease = 1 - Math.exp(-step * 9);
+      pointer.x += (pointer.toX - pointer.x) * ease;
+      pointer.y += (pointer.toY - pointer.y) * ease;
+      pointer.power += (pointer.toPower - pointer.power) * ease * .6;
+      paint();
+      frame = requestAnimationFrame(tick);
+    };
+    const run = () => {
+      cancelAnimationFrame(frame);
+      if (calm.matches) { waves = []; pointer.power = 0; paint(); }
+      else { last = performance.now(); frame = requestAnimationFrame(tick); }
+    };
+
+    addEventListener("pointermove", e => {
+      [pointer.toX, pointer.toY] = spot(e);
+      if (pointer.power < .02) { pointer.x = pointer.toX; pointer.y = pointer.toY; }
+      pointer.toPower = 1;
+    });
+    const leave = () => pointer.toPower = 0;
+    document.documentElement.addEventListener("pointerleave", leave);
+    addEventListener("pointercancel", leave);
+    addEventListener("pointerup", e => { if (e.pointerType !== "mouse") leave(); });
+    addEventListener("click", e => {
+      if (calm.matches || e.target.closest("a")) return;
+      const onDot = e.target.closest(".dot");
+      send(onDot ? home : spot(e), onDot ? 1.5 : .9);
+      if (onDot) { beat(); next = clock + 5.5; }
+    });
+    canvas.addEventListener("webglcontextlost", () => cancelAnimationFrame(frame));
+    calm.addEventListener("change", run);
+    new ResizeObserver(measure).observe(document.body);
+    measure();
+    run();
+  };
+  if (gl) start();
 }
 </script>
 </body>
